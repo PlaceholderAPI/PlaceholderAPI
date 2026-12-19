@@ -104,6 +104,15 @@ public final class CommandECloudUpdate extends PlaceholderCommand {
             Msg.msg(sender,
                     "&aSuccessfully downloaded updates, registering new versions.");
 
+            final List<PlaceholderExpansion> installed = expansions.stream()
+                    .map(expansion -> plugin.getLocalExpansionManager().findExpansionByName(expansion.getName()))
+                    .filter(Optional::isPresent)
+                    .map(Optional::get)
+                    .filter(expansion -> expansion.getExpansionType() == PlaceholderExpansion.Type.EXTERNAL)
+                    .collect(Collectors.toList());
+
+            installed.forEach(PlaceholderExpansion::unregister);
+
             final String message = classes.stream()
                     .filter(Objects::nonNull)
                     .map(plugin.getLocalExpansionManager()::register)
@@ -111,6 +120,10 @@ public final class CommandECloudUpdate extends PlaceholderCommand {
                     .map(Optional::get)
                     .map(expansion -> "  &a" + expansion.getName() + " &f" + expansion.getVersion())
                     .collect(Collectors.joining("\n"));
+
+            installed.stream()
+                    .filter(expansion -> !plugin.getLocalExpansionManager().findExpansionByIdentifier(expansion.getIdentifier()).isPresent())
+                    .forEach(PlaceholderExpansion::register);
 
             Msg.msg(sender,
                     "&7Registered expansions:", message);
