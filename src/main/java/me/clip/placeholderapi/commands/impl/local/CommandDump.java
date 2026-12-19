@@ -75,7 +75,7 @@ public final class CommandDump extends PlaceholderCommand {
     public void evaluate(@NotNull final PlaceholderAPIPlugin plugin,
                          @NotNull final CommandSender sender, @NotNull final String alias,
                          @NotNull @Unmodifiable final List<String> params) {
-        postDump(makeDump(plugin)).whenComplete((key, exception) -> {
+        postDump(plugin, makeDump(plugin)).whenComplete((key, exception) -> {
             if (exception != null) {
                 plugin.getLogger().log(Level.WARNING, "failed to post dump details", exception);
 
@@ -90,7 +90,7 @@ public final class CommandDump extends PlaceholderCommand {
     }
 
     @NotNull
-    private CompletableFuture<String> postDump(@NotNull final String dump) {
+    private CompletableFuture<String> postDump(@NotNull final PlaceholderAPIPlugin plugin, @NotNull final String dump) {
         return CompletableFuture.supplyAsync(() -> {
             try {
                 final HttpURLConnection connection = ((HttpURLConnection) new URL(URL + "documents")
@@ -112,7 +112,7 @@ public final class CommandDump extends PlaceholderCommand {
             } catch (final IOException ex) {
                 throw new CompletionException(ex);
             }
-        });
+        }, task -> plugin.getScheduler().runTaskAsynchronously(task));
     }
 
     @NotNull
