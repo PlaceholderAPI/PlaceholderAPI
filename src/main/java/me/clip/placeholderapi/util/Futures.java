@@ -67,7 +67,7 @@ public final class Futures {
     public static <T> CompletableFuture<List<T>> of(
             @NotNull final Collection<CompletableFuture<T>> futures) {
         return CompletableFuture.allOf(futures.toArray(new CompletableFuture[0]))
-                .thenApplyAsync($ -> awaitCompletion(futures));
+                .thenApply($ -> awaitCompletion(futures));
     }
 
     @NotNull
