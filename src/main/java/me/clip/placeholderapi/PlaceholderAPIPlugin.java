@@ -84,6 +84,8 @@ public final class PlaceholderAPIPlugin extends JavaPlugin {
     @NotNull
     private final TaskScheduler scheduler = UniversalScheduler.getScheduler(this);
 
+    private final ExpansionSafetyCheck expansionSafetyCheck = new ExpansionSafetyCheck(this);
+
     private BukkitAudiences adventure;
     private boolean safetyCheck = false;
 
@@ -146,7 +148,7 @@ public final class PlaceholderAPIPlugin extends JavaPlugin {
     public void onLoad() {
         saveDefaultConfig();
 
-        safetyCheck = new ExpansionSafetyCheck(this).runChecks();
+        safetyCheck = expansionSafetyCheck.runChecks();
 
         if (safetyCheck) {
             return;
@@ -178,6 +180,7 @@ public final class PlaceholderAPIPlugin extends JavaPlugin {
 
     @Override
     public void onDisable() {
+        expansionSafetyCheck.close();
         if (safetyCheck) {
             return;
         }
@@ -193,6 +196,10 @@ public final class PlaceholderAPIPlugin extends JavaPlugin {
         adventure = null;
 
         instance = null;
+    }
+
+    public void reloadWithSafetyCheck(@NotNull final CommandSender sender) {
+        expansionSafetyCheck.reload(sender);
     }
 
     public void reloadConf(@NotNull final CommandSender sender) {
