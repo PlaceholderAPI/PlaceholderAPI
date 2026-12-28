@@ -3184,7 +3184,8 @@ More information about the placeholders can be found in the [documentation](http
 /// integrated | Built into Plugin
 ///
 
-More information about the placeholders can be found in the [documentation](https://splugins.net/docs/tools-for-all-plugins-score/placeholders#executableitems). Arguments can be combined, and `<ids>`, `<slots>` and `<variables>` accept several values separated by commas.
+More information about the placeholders can be found in the [documentation](https://splugins.net/docs/tools-for-all-plugins-score/placeholders#executableitems).  
+`<options>` can be a comma-separated list of `<key>:<value>` pairs.
 
 ```
 %executableitems_checkamount%
