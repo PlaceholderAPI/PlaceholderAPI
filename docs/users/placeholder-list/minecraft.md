@@ -221,6 +221,8 @@ Further details on how to contribute to this list or the wiki as a whole can be 
         - **[essCore](#esscore)**
         - **[Essentials](#essentials)**
         - **[EventCore](#eventcore)**
+        - **[ExecutableBlocks](#executableblocks)**
+        - **[ExecutableItems](#executableitems)**
         - **[EZBlocks](#ezblocks)**
         - **[EZPrestige](#ezprestige)**
         - **[EZRanksPro](#ezrankspro)**
@@ -373,6 +375,7 @@ Further details on how to contribute to this list or the wiki as a whole can be 
     
     - **S**
         - **[Sack](#sack)**
+        - **[SCore](#score)**
         - **[ScreamingBedWars](#screamingbedwars)**
         - **[Seasons](#seasons)**
         - **[SellAll](#sellall)**
@@ -3158,6 +3161,44 @@ This expansion works with both Essentials and [EssentialsX](https://essentialsx.
 %eventcore_status%
 %eventcore_revive%
 %eventcore_revives%
+```
+
+----
+
+### **[ExecutableBlocks](https://splugins.net/plugins/executableblocks)**
+/// integrated | Built into Plugin
+///
+
+More information about the placeholders can be found in the [documentation](https://splugins.net/docs/tools-for-all-plugins-score/placeholders#executableblocks). Arguments can be combined, and `<ids>` and `<slots>` accept several values separated by commas.
+
+```
+%executableblocks_checkamount%
+%executableblocks_checkamount_id:<ids>%
+%executableblocks_checkamount_slot:<slots>%
+%executableblocks_checkamount_owner:<player>%
+%executableblocks_checkamount_owneruuid:<uuid>%
+%executableblocks_variables_block:<x>,<y>,<z>,<world>_variable:<variable>%
+```
+
+----
+
+### **[ExecutableItems](https://splugins.net/plugins/executableitems)**
+/// integrated | Built into Plugin
+///
+
+More information about the placeholders can be found in the [documentation](https://splugins.net/docs/tools-for-all-plugins-score/placeholders#executableitems). Arguments can be combined, and `<ids>`, `<slots>` and `<variables>` accept several values separated by commas.
+
+```
+%executableitems_checkamount%
+%executableitems_checkamount_id:<ids>%
+%executableitems_checkamount_slot:<slots>%
+%executableitems_checkamount_owner:<player>%
+%executableitems_checkamount_owneruuid:<uuid>%
+%executableitems_checkvar_var:<variables>%
+%executableitems_checkvar_id:<ids>_var:<variables>%
+%executableitems_checkvar_slot:<slots>_var:<variables>%
+%executableitems_set_<set>%
+%executableitems_set_<set>_tier%
 ```
 
 ----
@@ -5967,6 +6008,26 @@ For a description of the placeholders please read the [PvPManager Wiki](https://
 %sack_filled_slots% : the number of slots, which have some items.
 %sack_total_slots% : the total number of slots for all sacks in your inventory.
 %sack_total_item_count% : the total number of items held in all sacks in your inventory.
+```
+
+----
+
+### **[SCore](https://splugins.net/plugins/score/free)**
+/// integrated | Built into Plugin
+///
+
+More information about the placeholders can be found in the [documentation](https://splugins.net/docs/tools-for-all-plugins-score/placeholders#variables-placeholders). `<plugin>` is `EI`, `EB` or `EE`.
+
+```
+%score_variables_<variable>%
+%score_variables_<variable>_int%
+%score_variables_<variable>_<index>%
+%score_variables-contains_<variable>_<value>%
+%score_variables-size_<variable>%
+%score_cooldown_<plugin>:<id>:<activator>%
+%score_cooldown_<plugin>:<id>:<activator>_int%
+%score_cmd-damage-boost%
+%score_cmd-damage-resistance%
 ```
 
 ----
