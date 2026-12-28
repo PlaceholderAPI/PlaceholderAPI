@@ -3174,10 +3174,7 @@ More information about the placeholders can be found in the [documentation](http
 
 ```
 %executableblocks_checkamount%
-%executableblocks_checkamount_id:<ids>%
-%executableblocks_checkamount_slot:<slots>%
-%executableblocks_checkamount_owner:<player>%
-%executableblocks_checkamount_owneruuid:<uuid>%
+%executableblocks_checkamount_<options>%
 %executableblocks_variables_block:<x>,<y>,<z>,<world>_variable:<variable>%
 ```
 
