@@ -3189,13 +3189,9 @@ More information about the placeholders can be found in the [documentation](http
 
 ```
 %executableitems_checkamount%
-%executableitems_checkamount_id:<ids>%
-%executableitems_checkamount_slot:<slots>%
-%executableitems_checkamount_owner:<player>%
-%executableitems_checkamount_owneruuid:<uuid>%
+%executableitems_checkamount_<options>%
 %executableitems_checkvar_var:<variables>%
-%executableitems_checkvar_id:<ids>_var:<variables>%
-%executableitems_checkvar_slot:<slots>_var:<variables>%
+%executableitems_checkvar_<options>_var:<variables>%
 %executableitems_set_<set>%
 %executableitems_set_<set>_tier%
 ```
