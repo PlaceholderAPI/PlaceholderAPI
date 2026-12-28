@@ -3169,7 +3169,8 @@ This expansion works with both Essentials and [EssentialsX](https://essentialsx.
 /// integrated | Built into Plugin
 ///
 
-More information about the placeholders can be found in the [documentation](https://splugins.net/docs/tools-for-all-plugins-score/placeholders#executableblocks). Arguments can be combined, and `<ids>` and `<slots>` accept several values separated by commas.
+More information about the placeholders can be found in the [documentation](https://splugins.net/docs/tools-for-all-plugins-score/placeholders#executableblocks).  
+`<options>` can be a comma-separated list of `<key>:<value>` pairs.
 
 ```
 %executableblocks_checkamount%
