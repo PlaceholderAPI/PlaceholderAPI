@@ -365,6 +365,15 @@ If your plugin isn't shown here and you want it to be added, [read the Wiki READ
 - **[EventCore](https://www.spigotmc.org/resources/113142/)**
     - [ ] Supports placeholders.
     - [x] Provides own placeholders. [**[Link](../placeholder-list/minecraft.md#eventcore)**]
+- **[ExecutableBlocks](https://splugins.net/plugins/executableblocks)**
+    - [x] Supports placeholders.
+    - [x] Provides own placeholders. [**[Link](../placeholder-list/minecraft.md#executableblocks)**]
+- **[ExecutableEvents](https://splugins.net/plugins/executableevents)**
+    - [x] Supports placeholders.
+    - [ ] Provides own placeholders. [Link]
+- **[ExecutableItems](https://splugins.net/plugins/executableitems)**
+    - [x] Supports placeholders.
+    - [x] Provides own placeholders. [**[Link](../placeholder-list/minecraft.md#executableitems)**]
 - **[EZBlocks](https://www.spigotmc.org/resources/1499/)**
     - [x] Supports placeholders.
     - [x] Provides own placeholders. [**[Link](../placeholder-list/minecraft.md#ezblocks)**]
@@ -831,6 +840,9 @@ If your plugin isn't shown here and you want it to be added, [read the Wiki READ
 
 ----
 ## S
+- **[SCore](https://splugins.net/plugins/score/free)**
+    - [x] Supports placeholders.
+    - [x] Provides own placeholders. [**[Link](../placeholder-list/minecraft.md#score)**]
 - **[Scoreboard Sidebar API](https://www.spigotmc.org/resources/21042/)**
     - [x] Supports placeholders.
     - [ ] Provides own placeholders. [Link]
