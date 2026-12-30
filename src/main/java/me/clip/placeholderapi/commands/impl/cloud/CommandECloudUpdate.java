@@ -55,8 +55,10 @@ public final class CommandECloudUpdate extends PlaceholderCommand {
         return expansions.stream()
                 .map(expansion -> plugin.getCloudExpansionManager()
                         .downloadExpansion(expansion, expansion.getVersion()))
-                .map(future -> future.thenCompose(plugin.getLocalExpansionManager()::findExpansionInFile))
-                .collect(Futures.collector());
+                .collect(Futures.collector())
+                .thenCompose(files -> plugin.getLocalExpansionManager().findExpansionInFiles(files.stream()
+                        .filter(Objects::nonNull)
+                        .collect(Collectors.toList())));
     }
 
     @Override

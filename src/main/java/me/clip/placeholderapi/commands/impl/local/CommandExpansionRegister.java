@@ -63,6 +63,14 @@ public final class CommandExpansionRegister extends PlaceholderCommand {
 
         Futures.onMainThread(plugin, manager.findExpansionInFile(file), (clazz, exception) -> {
             if (exception != null) {
+                if (exception.getMessage() != null && exception.getMessage().contains("safety check")) {
+                    final boolean matched = exception.getMessage().contains("matched known malicious expansion");
+                    Msg.msg(sender, matched
+                            ? "&cExpansion withheld because its hash matches a known malicious expansion."
+                            : "&cExpansion withheld because its safety check could not verify the file.");
+                    plugin.getLogger().warning("Expansion safety check withheld " + file.getAbsolutePath());
+                    return;
+                }
                 Msg.msg(sender,
                         "&cFailed to find expansion in file: &f" + file);
 

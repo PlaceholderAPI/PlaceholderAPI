@@ -45,6 +45,29 @@ class ExpansionSafetyCheckTest {
                 "not-a-hash\r\n".getBytes(StandardCharsets.UTF_8))));
     }
 
+    @Test
+    void readsTwentyOneUniqueWindowsLineEndings() throws IOException {
+        final StringBuilder response = new StringBuilder();
+        final Set<String> expected = new HashSet<>();
+        for (int i = 0; i < 21; i++) {
+            final String hash = String.format("%064x", i + 1);
+            response.append(hash).append("\r\n");
+            expected.add(hash);
+        }
+
+        final Set<String> hashes = ExpansionSafetyCheck.readHashes(new ByteArrayInputStream(
+                response.toString().getBytes(StandardCharsets.UTF_8)));
+
+        assertEquals(expected, hashes);
+        assertEquals(21, hashes.size());
+    }
+
+    @Test
+    void rejectsAnEmptyHashList() {
+        assertThrows(IOException.class, () -> ExpansionSafetyCheck.readHashes(new ByteArrayInputStream(
+                "\r\n \n".getBytes(StandardCharsets.UTF_8))));
+    }
+
     private static String repeated(final char value) {
         final StringBuilder result = new StringBuilder(64);
         for (int i = 0; i < 64; i++) {

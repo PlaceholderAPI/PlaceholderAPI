@@ -22,8 +22,8 @@ package me.clip.placeholderapi;
 
 import java.io.File;
 import java.text.SimpleDateFormat;
-import java.util.HashMap;
 import java.util.Collection;
+import java.util.HashMap;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 
@@ -160,10 +160,6 @@ public final class PlaceholderAPIPlugin extends JavaPlugin {
 
         adventure = BukkitAudiences.create(this);
 
-        if (config.isCloudEnabled()) {
-            getCloudExpansionManager().load();
-        }
-
         if (config.checkUpdates()) {
             new UpdateChecker(this).fetch();
         }
@@ -193,18 +189,50 @@ public final class PlaceholderAPIPlugin extends JavaPlugin {
         return expansionSafetyCheck.verifyFiles(files);
     }
 
+    public CompletableFuture<ExpansionSafetyCheck.Verification> verifyExpansionFilesDetailed(
+            @NotNull final Collection<File> files) {
+        return expansionSafetyCheck.verifyFilesDetailed(files);
+    }
+
+    public CompletableFuture<ExpansionSafetyCheck.Verification> verifyExpansionDirectory() {
+        return expansionSafetyCheck.verifyDirectory();
+    }
+
+    public CompletableFuture<ExpansionSafetyCheck.Verification> verifyExpansionDirectoryForReload() {
+        return expansionSafetyCheck.verifyDirectory();
+    }
+
     public void reloadConf(@NotNull final CommandSender sender) {
+        reloadConf(sender, true, null);
+    }
+
+    public void reloadConf(@NotNull final CommandSender sender, final boolean readConfig,
+                           final ExpansionSafetyCheck.Verification verification) {
         getLocalExpansionManager().kill();
 
-        reloadConfig();
+        if (readConfig) {
+            reloadConfig();
+        }
 
-        getLocalExpansionManager().load(sender);
+        if (verification == null) {
+            getLocalExpansionManager().load(sender);
+        } else {
+            getLocalExpansionManager().load(sender, verification);
+        }
 
         if (config.isCloudEnabled()) {
             getCloudExpansionManager().load();
         } else {
             getCloudExpansionManager().kill();
         }
+    }
+
+    public void loadExpansionsOnStartup() {
+        getLocalExpansionManager().load(Bukkit.getConsoleSender(), () -> {
+            if (isEnabled() && config.isCloudEnabled()) {
+                getCloudExpansionManager().load();
+            }
+        });
     }
 
     @NotNull
@@ -276,12 +304,9 @@ public final class PlaceholderAPIPlugin extends JavaPlugin {
 
         try {
             Class.forName("org.bukkit.event.server.ServerLoadEvent");
-            new ServerLoadEventListener(this, () -> expansionSafetyCheck.runStartupCheck(
-                    () -> getLocalExpansionManager().load(Bukkit.getConsoleSender())));
+            new ServerLoadEventListener(this);
         } catch (final ClassNotFoundException ignored) {
-            scheduler
-                    .runTaskLater(() -> expansionSafetyCheck.runStartupCheck(
-                            () -> getLocalExpansionManager().load(Bukkit.getConsoleSender())), 1);
+            scheduler.runTaskLater(this::loadExpansionsOnStartup, 1);
         }
     }
 

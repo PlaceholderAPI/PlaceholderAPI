@@ -18,8 +18,9 @@ import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.attribute.BasicFileAttributes;
-import java.util.Collection;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -34,8 +35,8 @@ import java.util.concurrent.Future;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
-import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.logging.Level;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
@@ -60,8 +61,10 @@ public final class ExpansionSafetyCheck {
     private static final Pattern HASH_PATTERN = Pattern.compile("[0-9a-f]{64}");
 
     private final PlaceholderAPIPlugin main;
+    private volatile String hashListUrl = HASH_LIST_URL;
     private final AtomicBoolean reloadPending = new AtomicBoolean();
     private final AtomicBoolean closed = new AtomicBoolean();
+    private final AtomicReference<HttpURLConnection> activeConnection = new AtomicReference<>();
     private final ThreadPoolExecutor downloader = new ThreadPoolExecutor(1, 1, 0, TimeUnit.SECONDS,
             new ArrayBlockingQueue<>(1), runnable -> {
         final Thread thread = new Thread(runnable, "PlaceholderAPI-safety-check-download");
@@ -73,42 +76,9 @@ public final class ExpansionSafetyCheck {
         this.main = main;
     }
 
-    public void runStartupCheck(@NotNull final Runnable onSafe) {
-        if (!main.getPlaceholderAPIConfig().detectMaliciousExpansions()) {
-            onSafe.run();
-            return;
-        }
-
-        try {
-            main.getScheduler().runTaskAsynchronously(() -> {
-                final Inspection inspection;
-                try {
-                    inspection = inspectExpansions();
-                } catch (RuntimeException e) {
-                    main.getLogger().log(Level.SEVERE, "Expansion safety check failed; local expansion jars will not be loaded.", e);
-                    return;
-                }
-                if (closed.get()) {
-                    return;
-                }
-                if (shutdownIfMalicious(inspection.maliciousPaths)) {
-                    return;
-                }
-                if (!inspection.verified) {
-                    main.getLogger().severe("Local expansion jars were withheld because the safety check could not verify them. Fix the hash-list connection or set detect_malicious_expansions to false to load them.");
-                    return;
-                }
-                main.getScheduler().runTask(() -> {
-                    if (main.isEnabled() && !closed.get() && inspection.files.equals(snapshotExpansions())) {
-                        onSafe.run();
-                    } else if (!closed.get()) {
-                        main.getLogger().warning("Local expansion jars changed during the safety check and were withheld. Run /papi reload to check again.");
-                    }
-                });
-            });
-        } catch (RuntimeException e) {
-            main.getLogger().log(Level.SEVERE, "Could not schedule expansion safety check; local expansion jars will not be loaded.", e);
-        }
+    public boolean runChecks() {
+        return main.getPlaceholderAPIConfig().detectMaliciousExpansions()
+                && inspectFiles(listExpansionFiles()).matched;
     }
 
     public void reload(@NotNull final CommandSender sender) {
@@ -127,7 +97,7 @@ public final class ExpansionSafetyCheck {
         }
         if (!main.getPlaceholderAPIConfig().detectMaliciousExpansions()) {
             try {
-                main.reloadConf(sender);
+                main.reloadConf(sender, false, null);
             } finally {
                 reloadPending.set(false);
             }
@@ -136,97 +106,106 @@ public final class ExpansionSafetyCheck {
 
         try {
             Msg.msg(sender, "&eChecking expansions before reloading...");
-            main.getScheduler().runTaskAsynchronously(() -> {
+            main.verifyExpansionDirectoryForReload().whenComplete((verification, exception) -> main.getScheduler().runTask(() -> {
                 try {
-                    final Inspection inspection = inspectExpansions();
-                    if (closed.get()) {
-                        reloadPending.set(false);
+                    if (!main.isEnabled() || closed.get()) {
                         return;
                     }
-                    if (shutdownIfMalicious(inspection.maliciousPaths)) {
-                        reloadPending.set(false);
+                    if (exception != null || verification == null || !verification.verified) {
+                        Msg.msg(sender, "&cExpansion safety check could not verify the local jars. Reload was cancelled; current expansions remain loaded.");
                         return;
                     }
-                    main.getScheduler().runTask(() -> {
-                        try {
-                            if (!main.isEnabled() || closed.get()) {
-                                return;
-                            }
-
-                            if (!inspection.verified) {
-                                Msg.msg(sender, "&cExpansion safety check could not verify the local jars. Reload was cancelled.");
-                                return;
-                            }
-
-                            if (!inspection.files.equals(snapshotExpansions())) {
-                                Msg.msg(sender, "&cExpansions changed during the safety check. Please reload again.");
-                                return;
-                            }
-
-                            main.reloadConf(sender);
-                        } finally {
-                            reloadPending.set(false);
-                        }
-                    });
-                } catch (RuntimeException e) {
+                    main.reloadConf(sender, false, verification);
+                } finally {
                     reloadPending.set(false);
-                    main.getLogger().log(Level.SEVERE, "Failed to complete expansion safety check", e);
                 }
-            });
+            }));
         } catch (RuntimeException e) {
             reloadPending.set(false);
             throw e;
         }
     }
 
-    public CompletableFuture<Boolean> verifyFiles(@NotNull final Collection<File> files) {
-        if (!main.getPlaceholderAPIConfig().detectMaliciousExpansions()) {
-            return CompletableFuture.completedFuture(true);
-        }
-
-        final CompletableFuture<Boolean> result = new CompletableFuture<>();
+    public CompletableFuture<Verification> verifyDirectory() {
         try {
+            final CompletableFuture<Verification> result = new CompletableFuture<>();
             main.getScheduler().runTaskAsynchronously(() -> {
                 try {
-                    final Inspection inspection = inspectExpansions();
-                    final boolean malicious = shutdownIfMalicious(inspection.maliciousPaths);
-                    result.complete(!closed.get() && !malicious && inspection.verified
-                            && inspection.files.keySet().containsAll(files)
-                            && inspection.files.equals(snapshotExpansions()));
+                    result.complete(inspectFiles(listExpansionFiles()));
                 } catch (RuntimeException e) {
-                    main.getLogger().log(Level.SEVERE, "Expansion safety check failed; expansion jars will not be loaded.", e);
-                    result.complete(false);
+                    main.getLogger().log(Level.SEVERE, "Expansion safety check failed; local expansion jars will not be loaded.", e);
+                    result.complete(null);
                 }
             });
+            return result;
+        } catch (RuntimeException e) {
+            main.getLogger().log(Level.SEVERE, "Could not schedule expansion safety check; local expansion jars will not be loaded.", e);
+            return CompletableFuture.completedFuture(null);
+        }
+    }
+
+    public CompletableFuture<Boolean> verifyFiles(@NotNull final Collection<File> files) {
+        return verifyFilesDetailed(files).thenApply(Verification::isVerified);
+    }
+
+    public CompletableFuture<Verification> verifyFilesDetailed(@NotNull final Collection<File> files) {
+        try {
+            final CompletableFuture<Verification> result = new CompletableFuture<>();
+            main.getScheduler().runTaskAsynchronously(() -> {
+                try {
+                    result.complete(inspectFiles(files));
+                } catch (RuntimeException e) {
+                    main.getLogger().log(Level.SEVERE, "Expansion safety check failed; expansion jars will not be loaded.", e);
+                    result.complete(null);
+                }
+            });
+            return result;
         } catch (RuntimeException e) {
             main.getLogger().log(Level.SEVERE, "Could not schedule expansion safety check", e);
-            result.complete(false);
+            return CompletableFuture.completedFuture(null);
         }
-        return result;
     }
 
     public void close() {
-        closed.set(true);
-        downloader.shutdownNow();
+        synchronized (this) {
+            closed.set(true);
+        }
+        final HttpURLConnection connection = activeConnection.getAndSet(null);
+        if (connection != null) {
+            connection.disconnect();
+        }
+        for (Runnable queued : downloader.shutdownNow()) {
+            if (queued instanceof Future<?>) {
+                ((Future<?>) queued).cancel(true);
+            }
+        }
         reloadPending.set(false);
     }
 
-    private Inspection inspectExpansions() {
-        final Map<File, List<Object>> files = snapshotExpansions();
-        final Set<String> maliciousPaths = new HashSet<>();
-        if (!main.getLocalExpansionManager().getExpansionsFolder().isDirectory()) {
-            main.getLogger().severe("Expansion safety check could not inspect the local expansion directory.");
-            return new Inspection(files, maliciousPaths, false);
+    void setHashListUrlForTests(@NotNull final String url) {
+        hashListUrl = url;
+    }
+
+    private Verification inspectFiles(final Collection<File> requestedFiles) {
+        if (requestedFiles == null) {
+            return new Verification(Collections.emptyMap(), false, false, Collections.emptySet());
         }
-        if (files.isEmpty()) {
-            return new Inspection(files, maliciousPaths, true);
+        final Map<File, List<Object>> files = snapshot(requestedFiles);
+        if (files.size() != requestedFiles.size()) {
+            return new Verification(files, false, false, Collections.emptySet());
+        }
+        final Set<String> maliciousPaths = new HashSet<>();
+        if (closed.get()) {
+            return new Verification(files, false, false, Collections.emptySet());
+        }
+        if (files.isEmpty() || !main.getPlaceholderAPIConfig().detectMaliciousExpansions()) {
+            return new Verification(files, true, false, files.keySet());
         }
 
         final Set<String> knownMaliciousExpansions = loadHashes();
         if (knownMaliciousExpansions == null) {
-            return new Inspection(files, maliciousPaths, false);
+            return new Verification(files, false, false, Collections.emptySet());
         }
-
         if (!knownMaliciousExpansions.isEmpty()) {
             boolean fullyRead = true;
             for (File file : files.keySet()) {
@@ -240,35 +219,65 @@ public final class ExpansionSafetyCheck {
                     main.getLogger().log(Level.SEVERE, "Error occurred while trying to read " + file.getAbsolutePath(), e);
                 }
             }
-            return new Inspection(files, maliciousPaths, fullyRead);
+            if (closed.get()) {
+                return new Verification(files, false, false, Collections.emptySet());
+            }
+            if (!maliciousPaths.isEmpty()) {
+                if (isServerPaused()) {
+                    shutdownIfMalicious(maliciousPaths);
+                } else if (!closed.get()) {
+                    try {
+                        main.getScheduler().runTask(() -> shutdownIfMalicious(maliciousPaths));
+                    } catch (RuntimeException e) {
+                        main.getLogger().log(Level.SEVERE, "Could not schedule server shutdown after a matching expansion hash.", e);
+                    }
+                }
+                return new Verification(files, false, true, Collections.emptySet());
+            }
+            return new Verification(files, fullyRead && sameSnapshot(files), false, files.keySet());
         }
 
-        return new Inspection(files, maliciousPaths, true);
+        return new Verification(files, sameSnapshot(files), false, files.keySet());
     }
 
-    private Map<File, List<Object>> snapshotExpansions() {
-        final File[] files = main.getLocalExpansionManager().getExpansionsFolder().listFiles(file ->
-                file.isFile() && file.getName().endsWith(".jar"));
+    private List<File> listExpansionFiles() {
+        final File folder = main.getLocalExpansionManager().getExpansionsFolder();
+        if (!folder.isDirectory()) {
+            main.getLogger().severe("Expansion safety check could not inspect the local expansion directory.");
+            return null;
+        }
+        final File[] files = folder.listFiles((dir, name) -> name.endsWith(".jar"));
+        if (files == null) {
+            main.getLogger().severe("Expansion safety check could not list the local expansion directory.");
+            return null;
+        }
+        return Arrays.asList(files);
+    }
+
+    private Map<File, List<Object>> snapshot(final Collection<File> requestedFiles) {
         final Map<File, List<Object>> snapshot = new HashMap<>();
-        if (files != null) {
-            for (File file : files) {
-                try {
-                    final BasicFileAttributes attributes = java.nio.file.Files.readAttributes(file.toPath(), BasicFileAttributes.class);
-                    snapshot.put(file, Arrays.asList(attributes.size(), attributes.lastModifiedTime(), attributes.fileKey()));
-                } catch (IOException e) {
-                    snapshot.put(file, Arrays.asList(file.length(), file.lastModified()));
-                }
+        for (File input : requestedFiles) {
+            final File file = input.toPath().toAbsolutePath().normalize().toFile();
+            try {
+                final BasicFileAttributes attributes = java.nio.file.Files.readAttributes(file.toPath(), BasicFileAttributes.class);
+                snapshot.put(file, Arrays.asList(attributes.size(), attributes.lastModifiedTime(), attributes.fileKey()));
+            } catch (IOException e) {
+                main.getLogger().log(Level.SEVERE, "Could not inspect expansion file " + file.getAbsolutePath(), e);
             }
         }
         return snapshot;
     }
 
+    private boolean sameSnapshot(final Map<File, List<Object>> snapshot) {
+        return snapshot.equals(snapshot(snapshot.keySet()));
+    }
+
     private Set<String> loadHashes() {
         final Path cache = main.getDataFolder().toPath().resolve("malware-hashes.txt");
+        final AtomicBoolean cancelled = new AtomicBoolean();
         Future<Set<String>> download = null;
-        final AtomicReference<HttpURLConnection> connection = new AtomicReference<>();
         try {
-            download = downloader.submit(() -> downloadHashes(connection));
+            download = downloader.submit(() -> downloadHashes(cancelled));
             final Set<String> hashes = download.get(REQUEST_TIMEOUT_MS, TimeUnit.MILLISECONDS);
             try {
                 saveHashes(cache, hashes);
@@ -280,19 +289,28 @@ public final class ExpansionSafetyCheck {
             Thread.currentThread().interrupt();
             main.getLogger().log(Level.WARNING, "Interrupted while downloading anti malware hash check list", e);
         } catch (ExecutionException | TimeoutException | java.util.concurrent.RejectedExecutionException e) {
-            main.getLogger().log(Level.WARNING, "Failed to download anti malware hash check list from " + HASH_LIST_URL, e);
+            main.getLogger().log(Level.WARNING, "Failed to download anti malware hash check list from " + hashListUrl, e);
         } finally {
             if (download != null) {
-                if (!download.isDone() && connection.get() != null) {
-                    connection.get().disconnect();
+                if (!download.isDone()) {
+                    final HttpURLConnection connection;
+                    synchronized (this) {
+                        cancelled.set(true);
+                        connection = activeConnection.getAndSet(null);
+                    }
+                    if (connection != null) {
+                        connection.disconnect();
+                    }
+                    downloader.remove((Runnable) download);
                 }
                 download.cancel(true);
+                downloader.purge();
             }
         }
 
         try (InputStream input = java.nio.file.Files.newInputStream(cache)) {
             final Set<String> hashes = readHashes(input);
-            main.getLogger().warning("Using the last cached anti malware hash check list.");
+            main.getLogger().warning("Using the last cached anti malware hash check list; cached lists have no age limit and may be stale.");
             return hashes;
         } catch (IOException e) {
             main.getLogger().log(Level.SEVERE, "Expansion safety check could not complete: no valid cached hash list is available.", e);
@@ -300,9 +318,15 @@ public final class ExpansionSafetyCheck {
         }
     }
 
-    private static Set<String> downloadHashes(final AtomicReference<HttpURLConnection> activeConnection) throws Exception {
-        final HttpURLConnection connection = (HttpURLConnection) new URI(HASH_LIST_URL).toURL().openConnection();
-        activeConnection.set(connection);
+    private Set<String> downloadHashes(final AtomicBoolean cancelled) throws Exception {
+        final HttpURLConnection connection = (HttpURLConnection) new URI(hashListUrl).toURL().openConnection();
+        synchronized (this) {
+            if (closed.get() || cancelled.get()) {
+                connection.disconnect();
+                throw new IOException("Expansion safety check was cancelled or closed");
+            }
+            activeConnection.set(connection);
+        }
         connection.setConnectTimeout(CONNECT_TIMEOUT_MS);
         connection.setReadTimeout(READ_TIMEOUT_MS);
         connection.setRequestProperty("User-Agent", CloudExpansionManager.USER_AGENT);
@@ -314,6 +338,7 @@ public final class ExpansionSafetyCheck {
                 return readHashes(input);
             }
         } finally {
+            activeConnection.compareAndSet(connection, null);
             connection.disconnect();
         }
     }
@@ -364,25 +389,66 @@ public final class ExpansionSafetyCheck {
     }
 
     private boolean shutdownIfMalicious(final Set<String> maliciousPaths) {
-        if (maliciousPaths.isEmpty()) {
-            return false;
+        synchronized (this) {
+            if (closed.get() || maliciousPaths.isEmpty()) {
+                return false;
+            }
+
+            main.getLogger().severe(String.format(MESSAGE, maliciousPaths.stream().map(p -> "HASH OF " + p + " MATCHES KNOWN MALICIOUS EXPANSION DELETE IMMEDIATELY\n").collect(Collectors.joining())));
+            main.getServer().shutdown();
+            return true;
         }
-
-        main.getLogger().severe(String.format(MESSAGE, maliciousPaths.stream().map(p -> "HASH OF " + p + " MATCHES KNOWN MALICIOUS EXPANSION DELETE IMMEDIATELY\n").collect(Collectors.joining())));
-
-        main.getServer().shutdown();
-        return true;
     }
 
-    private static final class Inspection {
-        private final Map<File, List<Object>> files;
-        private final Set<String> maliciousPaths;
-        private final boolean verified;
+    private boolean isServerPaused() {
+        try {
+            return Boolean.TRUE.equals(main.getServer().getClass().getMethod("isPaused").invoke(main.getServer()));
+        } catch (ReflectiveOperationException | LinkageError ignored) {
+            return false;
+        }
+    }
 
-        private Inspection(final Map<File, List<Object>> files, final Set<String> maliciousPaths, final boolean verified) {
+    public final class Verification {
+        private final Map<File, List<Object>> files;
+        private final boolean verified;
+        private final boolean matched;
+        private final List<File> paths;
+
+        private Verification(final Map<File, List<Object>> files, final boolean verified,
+                             final boolean matched, final Set<File> paths) {
             this.files = files;
-            this.maliciousPaths = maliciousPaths;
             this.verified = verified;
+            this.matched = matched;
+            this.paths = Collections.unmodifiableList(new ArrayList<>(paths));
+        }
+
+        public boolean isVerified() {
+            return verified;
+        }
+
+        public boolean isMatched() {
+            return matched;
+        }
+
+        public List<File> getFiles() {
+            return paths;
+        }
+
+        public boolean isCurrent(final File file) {
+            if (closed.get()) {
+                return false;
+            }
+            final File normalized = file.toPath().toAbsolutePath().normalize().toFile();
+            final List<Object> expected = files.get(normalized);
+            if (expected == null) {
+                return false;
+            }
+            try {
+                final BasicFileAttributes attributes = java.nio.file.Files.readAttributes(normalized.toPath(), BasicFileAttributes.class);
+                return expected.equals(Arrays.asList(attributes.size(), attributes.lastModifiedTime(), attributes.fileKey()));
+            } catch (IOException e) {
+                return false;
+            }
         }
     }
 }
