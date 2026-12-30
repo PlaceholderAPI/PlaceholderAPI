@@ -453,7 +453,9 @@ public final class LocalExpansionManager implements Listener {
     public CompletableFuture<List<@Nullable Class<? extends PlaceholderExpansion>>> findExpansionInFiles(
             @NotNull final Collection<File> files) {
         return plugin.verifyExpansionFilesDetailed(files).thenCompose(verification -> {
-            if (verification == null || !verification.isVerified()) {
+            // Unreadable files are skipped, so nothing was verified if none of the requested files are left.
+            if (verification == null || !verification.isVerified()
+                    || (verification.getFiles().isEmpty() && !files.isEmpty())) {
                 final CompletableFuture<List<Class<? extends PlaceholderExpansion>>> failed = new CompletableFuture<>();
                 final String reason = verification != null && verification.isMatched()
                         ? "Expansion safety check matched known malicious expansion hash"

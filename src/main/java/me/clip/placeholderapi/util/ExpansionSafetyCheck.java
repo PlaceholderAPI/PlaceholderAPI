@@ -28,17 +28,17 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
-import java.util.concurrent.ArrayBlockingQueue;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Future;
-import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Consumer;
 import java.util.logging.Level;
+import java.util.logging.Logger;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
@@ -57,26 +57,44 @@ public final class ExpansionSafetyCheck {
     private static final String HASH_LIST_URL = "https://check.placeholderapi.com";
     private static final int CONNECT_TIMEOUT_MS = 2000;
     private static final int READ_TIMEOUT_MS = 45000;
-    private static final int REQUEST_TIMEOUT_MS = 20000;
+    // Limits a whole download, so it has to stay above the read timeout.
+    private static final int REQUEST_TIMEOUT_MS = 60000;
+    // How long a check waits for a new list before it falls back to the cached one.
+    private static final int CACHE_FALLBACK_MS = 3000;
     private static final int MAX_HASH_LIST_BYTES = 1024 * 1024;
     private static final Pattern HASH_PATTERN = Pattern.compile("[0-9a-f]{64}");
 
     private final PlaceholderAPIPlugin main;
-    private volatile String hashListUrl = HASH_LIST_URL;
+    private final Path cache;
+    private final Logger logger;
+    private final String hashListUrl;
+    private final int requestTimeoutMs;
+    private final int cacheFallbackMs;
     private final AtomicBoolean reloadPending = new AtomicBoolean();
     private final AtomicBoolean closed = new AtomicBoolean();
     private final AtomicBoolean maliciousShutdownRequested = new AtomicBoolean();
-    private final AtomicBoolean refreshPending = new AtomicBoolean();
-    private final Set<DownloadRequest> requests = Collections.newSetFromMap(new ConcurrentHashMap<DownloadRequest, Boolean>());
-    private final ThreadPoolExecutor downloader = new ThreadPoolExecutor(1, 1, 0, TimeUnit.SECONDS,
-            new ArrayBlockingQueue<>(1), runnable -> {
+    // The second thread enforces the time limit while the first one is blocked on the network.
+    private final ScheduledThreadPoolExecutor downloader = new ScheduledThreadPoolExecutor(2, runnable -> {
         final Thread thread = new Thread(runnable, "PlaceholderAPI-safety-check-download");
         thread.setDaemon(true);
         return thread;
     });
+    private DownloadRequest currentRequest;
 
     public ExpansionSafetyCheck(@NotNull final PlaceholderAPIPlugin main) {
+        this(main, main.getDataFolder().toPath().resolve("malware-hashes.txt"), main.getLogger(), HASH_LIST_URL,
+                REQUEST_TIMEOUT_MS, CACHE_FALLBACK_MS);
+    }
+
+    ExpansionSafetyCheck(final PlaceholderAPIPlugin main, final Path cache, final Logger logger,
+                         final String hashListUrl, final int requestTimeoutMs, final int cacheFallbackMs) {
         this.main = main;
+        this.cache = cache;
+        this.logger = logger;
+        this.hashListUrl = hashListUrl;
+        this.requestTimeoutMs = requestTimeoutMs;
+        this.cacheFallbackMs = cacheFallbackMs;
+        downloader.setRemoveOnCancelPolicy(true);
     }
 
     public boolean runChecks() {
@@ -118,6 +136,10 @@ public final class ExpansionSafetyCheck {
                     main.getScheduler().runTask(() -> {
                         try {
                             if (!main.isEnabled() || closed.get()) {
+                                return;
+                            }
+                            if (verification != null && verification.matched) {
+                                Msg.msg(sender, "&cA known malicious expansion was found. Reload was cancelled and the server is being stopped, check the console for details.");
                                 return;
                             }
                             if (exception != null || verification == null || !verification.verified) {
@@ -165,7 +187,9 @@ public final class ExpansionSafetyCheck {
     }
 
     public CompletableFuture<Boolean> verifyFiles(@NotNull final Collection<File> files) {
-        return verifyFilesDetailed(files).thenApply(verification -> verification != null && verification.isVerified());
+        // Unreadable files are skipped by the check, so they must not count as verified here.
+        return verifyFilesDetailed(files).thenApply(verification -> verification != null && verification.isVerified()
+                && verification.getFiles().size() == new HashSet<>(files).size());
     }
 
     public CompletableFuture<Verification> verifyFilesDetailed(@NotNull final Collection<File> files) {
@@ -191,28 +215,17 @@ public final class ExpansionSafetyCheck {
     }
 
     public void close() {
+        final DownloadRequest request;
         synchronized (this) {
             closed.set(true);
-            for (DownloadRequest request : requests) {
-                // onDisable runs on the server thread; interrupt here and leave disconnect() to the worker.
-                request.cancel(false);
-                final Future<?> future = request.future;
-                if (future != null) {
-                    future.cancel(true);
-                }
-            }
+            request = currentRequest;
         }
-        for (Runnable queued : downloader.shutdownNow()) {
-            if (queued instanceof Future<?>) {
-                ((Future<?>) queued).cancel(true);
-            }
+        if (request != null) {
+            // onDisable runs on the server thread; interrupt below and leave disconnect() to the worker.
+            request.cancel(false);
         }
+        downloader.shutdownNow();
         reloadPending.set(false);
-        refreshPending.set(false);
-    }
-
-    void setHashListUrlForTests(@NotNull final String url) {
-        hashListUrl = url;
     }
 
     private Verification inspectFiles(final Collection<File> requestedFiles) {
@@ -227,7 +240,7 @@ public final class ExpansionSafetyCheck {
             return new Verification(files, true, false, files.keySet());
         }
 
-        final Set<String> knownMaliciousExpansions = loadHashes();
+        final Set<String> knownMaliciousExpansions = loadHashes(this::recheckExpansions);
         if (knownMaliciousExpansions == null) {
             return new Verification(files, false, false, Collections.emptySet());
         }
@@ -309,101 +322,126 @@ public final class ExpansionSafetyCheck {
         return snapshot.equals(snapshot(snapshot.keySet()));
     }
 
-    private Set<String> loadHashes() {
-        final Path cache = main.getDataFolder().toPath().resolve("malware-hashes.txt");
-        try (InputStream input = java.nio.file.Files.newInputStream(cache)) {
-            final Set<String> cached = readHashes(input);
-            main.getLogger().warning("Using the last cached anti malware hash check list; cached lists have no age limit and may be stale.");
-            refreshHashesInBackground();
-            return cached;
-        } catch (IOException ignored) {
-            // A missing or invalid cache requires a successful download before external jars load.
+    /**
+     * Returns the newest hash list that is available without a long wait, or null if there is none.
+     *
+     * @param onLateHashes receives the new list if it only arrives after the cached one was returned
+     */
+    Set<String> loadHashes(final Consumer<Set<String>> onLateHashes) {
+        final Set<String> cached = readCachedHashes();
+        final DownloadRequest request = startDownload();
+        if (request == null) {
+            return null;
         }
 
-        final DownloadRequest request = new DownloadRequest();
-        Future<Set<String>> download = null;
         try {
-            synchronized (this) {
-                if (closed.get()) {
-                    return null;
-                }
-                requests.add(request);
-                download = downloader.submit(() -> downloadHashes(request));
-                request.future = download;
-            }
-            final Set<String> hashes = download.get(REQUEST_TIMEOUT_MS, TimeUnit.MILLISECONDS);
-            try {
-                saveHashes(cache, hashes);
-            } catch (IOException e) {
-                main.getLogger().log(Level.WARNING, "Failed to cache anti malware hash check list", e);
-            }
-            return hashes;
+            return request.result.get(cached == null ? requestTimeoutMs : cacheFallbackMs, TimeUnit.MILLISECONDS);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
-            main.getLogger().log(Level.WARNING, "Interrupted while downloading anti malware hash check list", e);
-        } catch (CancellationException e) {
-            if (!closed.get()) {
-                main.getLogger().log(Level.FINE, "Expansion safety check download was cancelled", e);
-            }
+            logger.log(Level.WARNING, "Interrupted while downloading anti malware hash check list", e);
             return null;
-        } catch (ExecutionException | TimeoutException | java.util.concurrent.RejectedExecutionException e) {
-            main.getLogger().log(Level.WARNING, "Failed to download anti malware hash check list from " + hashListUrl, e);
-        } finally {
-            if (download != null) {
-                if (!download.isDone()) {
-                    request.cancel(true);
-                    downloader.remove((Runnable) download);
+        } catch (TimeoutException e) {
+            if (cached != null) {
+                logger.warning("The anti malware hash check list is slow to download, using the last cached list for now. Expansions will be checked again once the new list arrives.");
+                if (request.late.compareAndSet(false, true)) {
+                    request.result.whenComplete((hashes, exception) -> handleLateHashes(onLateHashes, hashes, exception));
                 }
-                download.cancel(true);
-                downloader.purge();
+                return cached;
             }
-            requests.remove(request);
+            request.cancel(true);
+            logger.log(Level.WARNING, "Failed to download anti malware hash check list from " + hashListUrl, e);
+        } catch (ExecutionException | CancellationException e) {
+            if (closed.get()) {
+                return null;
+            }
+            logger.log(Level.WARNING, "Failed to download anti malware hash check list from " + hashListUrl, e);
+            if (cached != null) {
+                logger.warning("Using the last cached anti malware hash check list; cached lists have no age limit and may be stale.");
+                return cached;
+            }
         }
 
-        main.getLogger().severe("PlaceholderAPI could not verify local expansion jars because it could not download its malicious expansion hash list and has no cached copy. The local expansions were not loaded. Check HTTPS access to check.placeholderapi.com, then run /papi reload to retry.");
+        logger.severe("PlaceholderAPI could not verify local expansion jars because it could not download its malicious expansion hash list and has no cached copy. The local expansions were not loaded. Check HTTPS access to check.placeholderapi.com, then run /papi reload to retry.");
         return null;
     }
 
-    private void refreshHashesInBackground() {
-        if (!refreshPending.compareAndSet(false, true)) {
-            return;
+    private Set<String> readCachedHashes() {
+        try (InputStream input = java.nio.file.Files.newInputStream(cache)) {
+            return readHashes(input);
+        } catch (IOException ignored) {
+            // A missing or invalid cache requires a successful download before external jars load.
+            return null;
+        }
+    }
+
+    /**
+     * Starts a download, or joins the one that is already running. Returns null once closed.
+     */
+    private synchronized DownloadRequest startDownload() {
+        if (closed.get()) {
+            return null;
+        }
+        if (currentRequest != null && !currentRequest.result.isDone()) {
+            return currentRequest;
         }
 
         final DownloadRequest request = new DownloadRequest();
+        downloader.execute(() -> runDownload(request));
+        final Future<?> timeout = downloader.schedule(() -> {
+            request.result.completeExceptionally(new TimeoutException("No complete response within " + requestTimeoutMs + "ms"));
+            request.cancel(true);
+        }, requestTimeoutMs, TimeUnit.MILLISECONDS);
+        request.result.whenComplete((hashes, exception) -> timeout.cancel(false));
+        currentRequest = request;
+        return request;
+    }
+
+    private void runDownload(final DownloadRequest request) {
+        final Set<String> hashes;
         try {
-            synchronized (this) {
-                if (closed.get()) {
-                    refreshPending.set(false);
-                    return;
-                }
-                requests.add(request);
-                request.future = downloader.submit(() -> {
-                    try {
-                        final Set<String> hashes = downloadHashes(request);
-                        if (closed.get()) {
-                            return;
-                        }
-                        saveHashes(main.getDataFolder().toPath().resolve("malware-hashes.txt"), hashes);
-                        final List<File> currentFiles = listExpansionFiles();
-                        if (currentFiles != null && !closed.get()) {
-                            inspectFiles(snapshot(currentFiles), hashes);
-                        }
-                    } catch (Exception e) {
-                        if (!closed.get()) {
-                            main.getLogger().log(Level.WARNING, "Failed to refresh the anti malware hash check list in the background; the cached list remains in use.", e);
-                        }
-                    } finally {
-                        requests.remove(request);
-                        refreshPending.set(false);
-                    }
-                });
-            }
-        } catch (java.util.concurrent.RejectedExecutionException e) {
-            requests.remove(request);
-            refreshPending.set(false);
+            hashes = downloadHashes(request);
+        } catch (Throwable e) {
+            request.result.completeExceptionally(e);
+            return;
+        }
+
+        // Hand the list over before saving it, so a failed save can never skip a check.
+        request.result.complete(hashes);
+        if (closed.get()) {
+            return;
+        }
+        try {
+            saveHashes(cache, hashes);
+        } catch (IOException e) {
             if (!closed.get()) {
-                main.getLogger().log(Level.WARNING, "Could not schedule a background anti malware hash list refresh; the cached list remains in use.", e);
+                logger.log(Level.WARNING, "Failed to cache anti malware hash check list", e);
             }
+        }
+    }
+
+    private void handleLateHashes(final Consumer<Set<String>> onLateHashes, final Set<String> hashes,
+                                  final Throwable exception) {
+        if (closed.get()) {
+            return;
+        }
+        if (exception != null) {
+            logger.log(Level.WARNING, "Failed to refresh the anti malware hash check list in the background; the cached list remains in use.", exception);
+            return;
+        }
+        try {
+            onLateHashes.accept(hashes);
+        } catch (RuntimeException e) {
+            logger.log(Level.SEVERE, "Failed to check expansions against the new anti malware hash check list", e);
+        }
+    }
+
+    private void recheckExpansions(final Set<String> hashes) {
+        if (!main.getPlaceholderAPIConfig().detectMaliciousExpansions()) {
+            return;
+        }
+        final List<File> files = listExpansionFiles();
+        if (files != null) {
+            inspectFiles(snapshot(files), hashes);
         }
     }
 
@@ -434,9 +472,10 @@ public final class ExpansionSafetyCheck {
     }
 
     static final class DownloadRequest {
+        private final CompletableFuture<Set<String>> result = new CompletableFuture<>();
+        private final AtomicBoolean late = new AtomicBoolean();
         private boolean cancelled;
         private HttpURLConnection connection;
-        private volatile Future<?> future;
 
         synchronized boolean attach(final HttpURLConnection connection) {
             if (cancelled) {
@@ -465,6 +504,7 @@ public final class ExpansionSafetyCheck {
                     this.connection = null;
                 }
             }
+            result.cancel(false);
             if (connection != null) {
                 connection.disconnect();
             }
