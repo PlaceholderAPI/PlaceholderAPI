@@ -20,9 +20,12 @@
 
 package me.clip.placeholderapi;
 
+import java.io.File;
 import java.text.SimpleDateFormat;
 import java.util.HashMap;
+import java.util.Collection;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
 
 import me.clip.placeholderapi.commands.PlaceholderCommandRouter;
 import me.clip.placeholderapi.configuration.PlaceholderAPIConfig;
@@ -87,7 +90,6 @@ public final class PlaceholderAPIPlugin extends JavaPlugin {
     private final ExpansionSafetyCheck expansionSafetyCheck = new ExpansionSafetyCheck(this);
 
     private BukkitAudiences adventure;
-    private boolean safetyCheck = false;
 
 
     /**
@@ -147,22 +149,11 @@ public final class PlaceholderAPIPlugin extends JavaPlugin {
     @Override
     public void onLoad() {
         saveDefaultConfig();
-
-        safetyCheck = expansionSafetyCheck.runChecks();
-
-        if (safetyCheck) {
-            return;
-        }
-
         instance = this;
     }
 
     @Override
     public void onEnable() {
-        if (safetyCheck) {
-            return;
-        }
-
         setupCommand();
         setupMetrics();
         setupExpansions();
@@ -181,10 +172,6 @@ public final class PlaceholderAPIPlugin extends JavaPlugin {
     @Override
     public void onDisable() {
         expansionSafetyCheck.close();
-        if (safetyCheck) {
-            return;
-        }
-
         getCloudExpansionManager().kill();
         getLocalExpansionManager().kill();
 
@@ -200,6 +187,10 @@ public final class PlaceholderAPIPlugin extends JavaPlugin {
 
     public void reloadWithSafetyCheck(@NotNull final CommandSender sender) {
         expansionSafetyCheck.reload(sender);
+    }
+
+    public CompletableFuture<Boolean> verifyExpansionFiles(@NotNull final Collection<File> files) {
+        return expansionSafetyCheck.verifyFiles(files);
     }
 
     public void reloadConf(@NotNull final CommandSender sender) {
@@ -285,10 +276,12 @@ public final class PlaceholderAPIPlugin extends JavaPlugin {
 
         try {
             Class.forName("org.bukkit.event.server.ServerLoadEvent");
-            new ServerLoadEventListener(this);
+            new ServerLoadEventListener(this, () -> expansionSafetyCheck.runStartupCheck(
+                    () -> getLocalExpansionManager().load(Bukkit.getConsoleSender())));
         } catch (final ClassNotFoundException ignored) {
             scheduler
-                    .runTaskLater(() -> getLocalExpansionManager().load(Bukkit.getConsoleSender()), 1);
+                    .runTaskLater(() -> expansionSafetyCheck.runStartupCheck(
+                            () -> getLocalExpansionManager().load(Bukkit.getConsoleSender())), 1);
         }
     }
 

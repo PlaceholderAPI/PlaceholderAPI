@@ -31,10 +31,10 @@ import org.jetbrains.annotations.NotNull;
 public final class ServerLoadEventListener implements Listener {
 
     @NotNull
-    private final PlaceholderAPIPlugin plugin;
+    private final Runnable loadExpansions;
 
-    public ServerLoadEventListener(@NotNull final PlaceholderAPIPlugin plugin) {
-        this.plugin = plugin;
+    public ServerLoadEventListener(@NotNull final PlaceholderAPIPlugin plugin, @NotNull final Runnable loadExpansions) {
+        this.loadExpansions = loadExpansions;
 
         Bukkit.getPluginManager().registerEvents(this, plugin);
     }
@@ -42,7 +42,7 @@ public final class ServerLoadEventListener implements Listener {
     @EventHandler
     public void onServerLoad(@NotNull final ServerLoadEvent event) {
         HandlerList.unregisterAll(this);
-        plugin.getLocalExpansionManager().load(Bukkit.getConsoleSender());
+        loadExpansions.run();
     }
 
 }

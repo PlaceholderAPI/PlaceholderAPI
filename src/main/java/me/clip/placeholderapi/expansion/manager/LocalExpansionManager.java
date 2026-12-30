@@ -406,13 +406,21 @@ public final class LocalExpansionManager implements Listener {
             return CompletableFuture.completedFuture(Collections.emptyList());
         }
 
-        return Arrays.stream(files)
-                .map(this::findExpansionInFile)
-                .collect(Futures.collector());
+        final List<File> expansionFiles = Arrays.asList(files);
+        return plugin.verifyExpansionFiles(expansionFiles).thenCompose(safe -> safe
+                ? expansionFiles.stream().map(this::loadExpansionInFile).collect(Futures.collector())
+                : CompletableFuture.completedFuture(Collections.emptyList()));
     }
 
     @NotNull
     public CompletableFuture<@Nullable Class<? extends PlaceholderExpansion>> findExpansionInFile(
+            @NotNull final File file) {
+        return plugin.verifyExpansionFiles(Collections.singleton(file)).thenCompose(safe -> safe
+                ? loadExpansionInFile(file)
+                : CompletableFuture.completedFuture(null));
+    }
+
+    private CompletableFuture<@Nullable Class<? extends PlaceholderExpansion>> loadExpansionInFile(
             @NotNull final File file) {
         return CompletableFuture.supplyAsync(() -> {
             try {
