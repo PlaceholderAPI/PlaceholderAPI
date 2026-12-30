@@ -56,7 +56,7 @@ public final class ExpansionSafetyCheck {
 
     private static final String HASH_LIST_URL = "https://check.placeholderapi.com";
     private static final int CONNECT_TIMEOUT_MS = 2000;
-    private static final int READ_TIMEOUT_MS = 15000;
+    private static final int READ_TIMEOUT_MS = 45000;
     private static final int REQUEST_TIMEOUT_MS = 20000;
     private static final int MAX_HASH_LIST_BYTES = 1024 * 1024;
     private static final Pattern HASH_PATTERN = Pattern.compile("[0-9a-f]{64}");
@@ -66,6 +66,7 @@ public final class ExpansionSafetyCheck {
     private final AtomicBoolean reloadPending = new AtomicBoolean();
     private final AtomicBoolean closed = new AtomicBoolean();
     private final AtomicBoolean maliciousShutdownRequested = new AtomicBoolean();
+    private final AtomicBoolean refreshPending = new AtomicBoolean();
     private final Set<DownloadRequest> requests = Collections.newSetFromMap(new ConcurrentHashMap<DownloadRequest, Boolean>());
     private final ThreadPoolExecutor downloader = new ThreadPoolExecutor(1, 1, 0, TimeUnit.SECONDS,
             new ArrayBlockingQueue<>(1), runnable -> {
@@ -207,6 +208,7 @@ public final class ExpansionSafetyCheck {
             }
         }
         reloadPending.set(false);
+        refreshPending.set(false);
     }
 
     void setHashListUrlForTests(@NotNull final String url) {
@@ -218,10 +220,6 @@ public final class ExpansionSafetyCheck {
             return new Verification(Collections.emptyMap(), false, false, Collections.emptySet());
         }
         final Map<File, List<Object>> files = snapshot(requestedFiles);
-        if (files.size() != requestedFiles.size()) {
-            return new Verification(files, false, false, Collections.emptySet());
-        }
-        final Set<String> maliciousPaths = new HashSet<>();
         if (closed.get()) {
             return new Verification(files, false, false, Collections.emptySet());
         }
@@ -233,17 +231,25 @@ public final class ExpansionSafetyCheck {
         if (knownMaliciousExpansions == null) {
             return new Verification(files, false, false, Collections.emptySet());
         }
+        return inspectFiles(files, knownMaliciousExpansions);
+    }
+
+    private Verification inspectFiles(final Map<File, List<Object>> files,
+                                      final Set<String> knownMaliciousExpansions) {
+        final Set<String> maliciousPaths = new HashSet<>();
+        final Map<File, List<Object>> readableFiles = new HashMap<>();
         if (!knownMaliciousExpansions.isEmpty()) {
-            boolean fullyRead = true;
-            for (File file : files.keySet()) {
+            for (Map.Entry<File, List<Object>> entry : files.entrySet()) {
+                final File file = entry.getKey();
                 try {
                     final String hash = Files.asByteSource(file).hash(Hashing.sha256()).toString();
                     if (knownMaliciousExpansions.contains(hash)) {
                         maliciousPaths.add(file.getAbsolutePath());
+                    } else {
+                        readableFiles.put(file, entry.getValue());
                     }
                 } catch (IOException e) {
-                    fullyRead = false;
-                    main.getLogger().log(Level.SEVERE, "Error occurred while trying to read " + file.getAbsolutePath(), e);
+                    main.getLogger().log(Level.WARNING, "Skipping unreadable expansion file " + file.getAbsolutePath(), e);
                 }
             }
             if (closed.get()) {
@@ -264,10 +270,11 @@ public final class ExpansionSafetyCheck {
                 }
                 return new Verification(files, false, true, Collections.emptySet());
             }
-            return new Verification(files, fullyRead && sameSnapshot(files), false, files.keySet());
+        } else {
+            readableFiles.putAll(files);
         }
 
-        return new Verification(files, sameSnapshot(files), false, files.keySet());
+        return new Verification(readableFiles, sameSnapshot(readableFiles), false, readableFiles.keySet());
     }
 
     private List<File> listExpansionFiles() {
@@ -292,7 +299,7 @@ public final class ExpansionSafetyCheck {
                 final BasicFileAttributes attributes = java.nio.file.Files.readAttributes(file.toPath(), BasicFileAttributes.class);
                 snapshot.put(file, Arrays.asList(attributes.size(), attributes.lastModifiedTime(), attributes.fileKey()));
             } catch (IOException e) {
-                main.getLogger().log(Level.SEVERE, "Could not inspect expansion file " + file.getAbsolutePath(), e);
+                main.getLogger().log(Level.WARNING, "Skipping expansion file that could not be inspected " + file.getAbsolutePath(), e);
             }
         }
         return snapshot;
@@ -304,6 +311,15 @@ public final class ExpansionSafetyCheck {
 
     private Set<String> loadHashes() {
         final Path cache = main.getDataFolder().toPath().resolve("malware-hashes.txt");
+        try (InputStream input = java.nio.file.Files.newInputStream(cache)) {
+            final Set<String> cached = readHashes(input);
+            main.getLogger().warning("Using the last cached anti malware hash check list; cached lists have no age limit and may be stale.");
+            refreshHashesInBackground();
+            return cached;
+        } catch (IOException ignored) {
+            // A missing or invalid cache requires a successful download before external jars load.
+        }
+
         final DownloadRequest request = new DownloadRequest();
         Future<Set<String>> download = null;
         try {
@@ -344,13 +360,50 @@ public final class ExpansionSafetyCheck {
             requests.remove(request);
         }
 
-        try (InputStream input = java.nio.file.Files.newInputStream(cache)) {
-            final Set<String> hashes = readHashes(input);
-            main.getLogger().warning("Using the last cached anti malware hash check list; cached lists have no age limit and may be stale.");
-            return hashes;
-        } catch (IOException e) {
-            main.getLogger().log(Level.SEVERE, "Expansion safety check could not complete: no valid cached hash list is available.", e);
-            return null;
+        main.getLogger().severe("PlaceholderAPI could not verify local expansion jars because it could not download its malicious expansion hash list and has no cached copy. The local expansions were not loaded. Check HTTPS access to check.placeholderapi.com, then run /papi reload to retry.");
+        return null;
+    }
+
+    private void refreshHashesInBackground() {
+        if (!refreshPending.compareAndSet(false, true)) {
+            return;
+        }
+
+        final DownloadRequest request = new DownloadRequest();
+        try {
+            synchronized (this) {
+                if (closed.get()) {
+                    refreshPending.set(false);
+                    return;
+                }
+                requests.add(request);
+                request.future = downloader.submit(() -> {
+                    try {
+                        final Set<String> hashes = downloadHashes(request);
+                        if (closed.get()) {
+                            return;
+                        }
+                        saveHashes(main.getDataFolder().toPath().resolve("malware-hashes.txt"), hashes);
+                        final List<File> currentFiles = listExpansionFiles();
+                        if (currentFiles != null && !closed.get()) {
+                            inspectFiles(snapshot(currentFiles), hashes);
+                        }
+                    } catch (Exception e) {
+                        if (!closed.get()) {
+                            main.getLogger().log(Level.WARNING, "Failed to refresh the anti malware hash check list in the background; the cached list remains in use.", e);
+                        }
+                    } finally {
+                        requests.remove(request);
+                        refreshPending.set(false);
+                    }
+                });
+            }
+        } catch (java.util.concurrent.RejectedExecutionException e) {
+            requests.remove(request);
+            refreshPending.set(false);
+            if (!closed.get()) {
+                main.getLogger().log(Level.WARNING, "Could not schedule a background anti malware hash list refresh; the cached list remains in use.", e);
+            }
         }
     }
 
