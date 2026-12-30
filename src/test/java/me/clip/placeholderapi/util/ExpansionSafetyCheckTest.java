@@ -16,6 +16,8 @@ import org.junit.jupiter.api.Test;
 
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
+import java.net.HttpURLConnection;
+import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.util.HashSet;
 import java.util.Set;
@@ -66,6 +68,66 @@ class ExpansionSafetyCheckTest {
     void rejectsAnEmptyHashList() {
         assertThrows(IOException.class, () -> ExpansionSafetyCheck.readHashes(new ByteArrayInputStream(
                 "\r\n \n".getBytes(StandardCharsets.UTF_8))));
+    }
+
+    @Test
+    void cancellationOnlyDisconnectsItsOwnRequest() throws IOException {
+        final ExpansionSafetyCheck.DownloadRequest first = new ExpansionSafetyCheck.DownloadRequest();
+        final ExpansionSafetyCheck.DownloadRequest second = new ExpansionSafetyCheck.DownloadRequest();
+        final TrackingConnection firstConnection = new TrackingConnection();
+        final TrackingConnection secondConnection = new TrackingConnection();
+
+        first.attach(firstConnection);
+        second.attach(secondConnection);
+        first.cancel(true);
+
+        assertEquals(1, firstConnection.disconnects);
+        assertEquals(0, secondConnection.disconnects);
+        assertEquals(false, second.isCancelled());
+    }
+
+    @Test
+    void queuedCancellationPreventsConnectionAttachment() throws IOException {
+        final ExpansionSafetyCheck.DownloadRequest request = new ExpansionSafetyCheck.DownloadRequest();
+        final TrackingConnection connection = new TrackingConnection();
+
+        request.cancel(true);
+
+        assertEquals(false, request.attach(connection));
+        assertEquals(0, connection.disconnects);
+    }
+
+    @Test
+    void shutdownCancellationDoesNotDisconnectOnTheCallingThread() throws IOException {
+        final ExpansionSafetyCheck.DownloadRequest request = new ExpansionSafetyCheck.DownloadRequest();
+        final TrackingConnection connection = new TrackingConnection();
+        request.attach(connection);
+
+        request.cancel(false);
+
+        assertEquals(0, connection.disconnects);
+        assertEquals(true, request.isCancelled());
+    }
+
+    private static final class TrackingConnection extends HttpURLConnection {
+        private int disconnects;
+
+        private TrackingConnection() throws IOException {
+            super(new URL("http://127.0.0.1/"));
+        }
+
+        @Override
+        public void disconnect() {
+            disconnects++;
+        }
+
+        @Override
+        public boolean usingProxy() {
+            return false;
+        }
+
+        @Override
+        public void connect() {}
     }
 
     private static String repeated(final char value) {

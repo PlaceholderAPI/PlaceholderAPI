@@ -29,6 +29,8 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Future;
@@ -36,7 +38,6 @@ import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.concurrent.atomic.AtomicReference;
 import java.util.logging.Level;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
@@ -64,7 +65,8 @@ public final class ExpansionSafetyCheck {
     private volatile String hashListUrl = HASH_LIST_URL;
     private final AtomicBoolean reloadPending = new AtomicBoolean();
     private final AtomicBoolean closed = new AtomicBoolean();
-    private final AtomicReference<HttpURLConnection> activeConnection = new AtomicReference<>();
+    private final AtomicBoolean maliciousShutdownRequested = new AtomicBoolean();
+    private final Set<DownloadRequest> requests = Collections.newSetFromMap(new ConcurrentHashMap<DownloadRequest, Boolean>());
     private final ThreadPoolExecutor downloader = new ThreadPoolExecutor(1, 1, 0, TimeUnit.SECONDS,
             new ArrayBlockingQueue<>(1), runnable -> {
         final Thread thread = new Thread(runnable, "PlaceholderAPI-safety-check-download");
@@ -106,20 +108,33 @@ public final class ExpansionSafetyCheck {
 
         try {
             Msg.msg(sender, "&eChecking expansions before reloading...");
-            main.verifyExpansionDirectoryForReload().whenComplete((verification, exception) -> main.getScheduler().runTask(() -> {
-                try {
-                    if (!main.isEnabled() || closed.get()) {
-                        return;
-                    }
-                    if (exception != null || verification == null || !verification.verified) {
-                        Msg.msg(sender, "&cExpansion safety check could not verify the local jars. Reload was cancelled; current expansions remain loaded.");
-                        return;
-                    }
-                    main.reloadConf(sender, false, verification);
-                } finally {
+            main.verifyExpansionDirectory().whenComplete((verification, exception) -> {
+                if (!main.isEnabled() || closed.get()) {
                     reloadPending.set(false);
+                    return;
                 }
-            }));
+                try {
+                    main.getScheduler().runTask(() -> {
+                        try {
+                            if (!main.isEnabled() || closed.get()) {
+                                return;
+                            }
+                            if (exception != null || verification == null || !verification.verified) {
+                                Msg.msg(sender, "&cExpansion safety check could not verify the local jars. Reload was cancelled; current expansions remain loaded.");
+                                return;
+                            }
+                            main.reloadConf(sender, false, verification);
+                        } finally {
+                            reloadPending.set(false);
+                        }
+                    });
+                } catch (RuntimeException e) {
+                    reloadPending.set(false);
+                    if (!closed.get()) {
+                        main.getLogger().log(Level.SEVERE, "Could not schedule the expansion reload callback", e);
+                    }
+                }
+            });
         } catch (RuntimeException e) {
             reloadPending.set(false);
             throw e;
@@ -133,6 +148,10 @@ public final class ExpansionSafetyCheck {
                 try {
                     result.complete(inspectFiles(listExpansionFiles()));
                 } catch (RuntimeException e) {
+                    if (closed.get()) {
+                        result.complete(null);
+                        return;
+                    }
                     main.getLogger().log(Level.SEVERE, "Expansion safety check failed; local expansion jars will not be loaded.", e);
                     result.complete(null);
                 }
@@ -145,7 +164,7 @@ public final class ExpansionSafetyCheck {
     }
 
     public CompletableFuture<Boolean> verifyFiles(@NotNull final Collection<File> files) {
-        return verifyFilesDetailed(files).thenApply(Verification::isVerified);
+        return verifyFilesDetailed(files).thenApply(verification -> verification != null && verification.isVerified());
     }
 
     public CompletableFuture<Verification> verifyFilesDetailed(@NotNull final Collection<File> files) {
@@ -155,6 +174,10 @@ public final class ExpansionSafetyCheck {
                 try {
                     result.complete(inspectFiles(files));
                 } catch (RuntimeException e) {
+                    if (closed.get()) {
+                        result.complete(null);
+                        return;
+                    }
                     main.getLogger().log(Level.SEVERE, "Expansion safety check failed; expansion jars will not be loaded.", e);
                     result.complete(null);
                 }
@@ -169,10 +192,14 @@ public final class ExpansionSafetyCheck {
     public void close() {
         synchronized (this) {
             closed.set(true);
-        }
-        final HttpURLConnection connection = activeConnection.getAndSet(null);
-        if (connection != null) {
-            connection.disconnect();
+            for (DownloadRequest request : requests) {
+                // onDisable runs on the server thread; interrupt here and leave disconnect() to the worker.
+                request.cancel(false);
+                final Future<?> future = request.future;
+                if (future != null) {
+                    future.cancel(true);
+                }
+            }
         }
         for (Runnable queued : downloader.shutdownNow()) {
             if (queued instanceof Future<?>) {
@@ -228,6 +255,9 @@ public final class ExpansionSafetyCheck {
                 } else if (!closed.get()) {
                     try {
                         main.getScheduler().runTask(() -> shutdownIfMalicious(maliciousPaths));
+                        if (isServerPaused()) {
+                            shutdownIfMalicious(maliciousPaths);
+                        }
                     } catch (RuntimeException e) {
                         main.getLogger().log(Level.SEVERE, "Could not schedule server shutdown after a matching expansion hash.", e);
                     }
@@ -274,10 +304,17 @@ public final class ExpansionSafetyCheck {
 
     private Set<String> loadHashes() {
         final Path cache = main.getDataFolder().toPath().resolve("malware-hashes.txt");
-        final AtomicBoolean cancelled = new AtomicBoolean();
+        final DownloadRequest request = new DownloadRequest();
         Future<Set<String>> download = null;
         try {
-            download = downloader.submit(() -> downloadHashes(cancelled));
+            synchronized (this) {
+                if (closed.get()) {
+                    return null;
+                }
+                requests.add(request);
+                download = downloader.submit(() -> downloadHashes(request));
+                request.future = download;
+            }
             final Set<String> hashes = download.get(REQUEST_TIMEOUT_MS, TimeUnit.MILLISECONDS);
             try {
                 saveHashes(cache, hashes);
@@ -288,24 +325,23 @@ public final class ExpansionSafetyCheck {
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             main.getLogger().log(Level.WARNING, "Interrupted while downloading anti malware hash check list", e);
+        } catch (CancellationException e) {
+            if (!closed.get()) {
+                main.getLogger().log(Level.FINE, "Expansion safety check download was cancelled", e);
+            }
+            return null;
         } catch (ExecutionException | TimeoutException | java.util.concurrent.RejectedExecutionException e) {
             main.getLogger().log(Level.WARNING, "Failed to download anti malware hash check list from " + hashListUrl, e);
         } finally {
             if (download != null) {
                 if (!download.isDone()) {
-                    final HttpURLConnection connection;
-                    synchronized (this) {
-                        cancelled.set(true);
-                        connection = activeConnection.getAndSet(null);
-                    }
-                    if (connection != null) {
-                        connection.disconnect();
-                    }
+                    request.cancel(true);
                     downloader.remove((Runnable) download);
                 }
                 download.cancel(true);
                 downloader.purge();
             }
+            requests.remove(request);
         }
 
         try (InputStream input = java.nio.file.Files.newInputStream(cache)) {
@@ -318,19 +354,20 @@ public final class ExpansionSafetyCheck {
         }
     }
 
-    private Set<String> downloadHashes(final AtomicBoolean cancelled) throws Exception {
+    private Set<String> downloadHashes(final DownloadRequest request) throws Exception {
         final HttpURLConnection connection = (HttpURLConnection) new URI(hashListUrl).toURL().openConnection();
-        synchronized (this) {
-            if (closed.get() || cancelled.get()) {
+        if (closed.get() || !request.attach(connection)) {
+            connection.disconnect();
+            throw new IOException("Expansion safety check was cancelled or closed");
+        }
+        try {
+            if (closed.get() || request.isCancelled()) {
                 connection.disconnect();
                 throw new IOException("Expansion safety check was cancelled or closed");
             }
-            activeConnection.set(connection);
-        }
-        connection.setConnectTimeout(CONNECT_TIMEOUT_MS);
-        connection.setReadTimeout(READ_TIMEOUT_MS);
-        connection.setRequestProperty("User-Agent", CloudExpansionManager.USER_AGENT);
-        try {
+            connection.setConnectTimeout(CONNECT_TIMEOUT_MS);
+            connection.setReadTimeout(READ_TIMEOUT_MS);
+            connection.setRequestProperty("User-Agent", CloudExpansionManager.USER_AGENT);
             if (connection.getResponseCode() != HttpURLConnection.HTTP_OK) {
                 throw new IOException("Unexpected HTTP status: " + connection.getResponseCode());
             }
@@ -338,8 +375,46 @@ public final class ExpansionSafetyCheck {
                 return readHashes(input);
             }
         } finally {
-            activeConnection.compareAndSet(connection, null);
+            request.clear(connection);
             connection.disconnect();
+        }
+    }
+
+    static final class DownloadRequest {
+        private boolean cancelled;
+        private HttpURLConnection connection;
+        private volatile Future<?> future;
+
+        synchronized boolean attach(final HttpURLConnection connection) {
+            if (cancelled) {
+                return false;
+            }
+            this.connection = connection;
+            return true;
+        }
+
+        synchronized boolean isCancelled() {
+            return cancelled;
+        }
+
+        synchronized void clear(final HttpURLConnection connection) {
+            if (this.connection == connection) {
+                this.connection = null;
+            }
+        }
+
+        void cancel(final boolean disconnect) {
+            final HttpURLConnection connection;
+            synchronized (this) {
+                cancelled = true;
+                connection = disconnect ? this.connection : null;
+                if (disconnect) {
+                    this.connection = null;
+                }
+            }
+            if (connection != null) {
+                connection.disconnect();
+            }
         }
     }
 
@@ -390,7 +465,7 @@ public final class ExpansionSafetyCheck {
 
     private boolean shutdownIfMalicious(final Set<String> maliciousPaths) {
         synchronized (this) {
-            if (closed.get() || maliciousPaths.isEmpty()) {
+            if (closed.get() || maliciousPaths.isEmpty() || !maliciousShutdownRequested.compareAndSet(false, true)) {
                 return false;
             }
 

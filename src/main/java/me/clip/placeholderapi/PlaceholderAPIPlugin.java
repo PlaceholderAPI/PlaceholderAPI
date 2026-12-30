@@ -198,10 +198,6 @@ public final class PlaceholderAPIPlugin extends JavaPlugin {
         return expansionSafetyCheck.verifyDirectory();
     }
 
-    public CompletableFuture<ExpansionSafetyCheck.Verification> verifyExpansionDirectoryForReload() {
-        return expansionSafetyCheck.verifyDirectory();
-    }
-
     public void reloadConf(@NotNull final CommandSender sender) {
         reloadConf(sender, true, null);
     }
