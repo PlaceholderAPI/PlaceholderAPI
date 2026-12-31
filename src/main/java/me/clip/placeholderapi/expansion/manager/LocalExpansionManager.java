@@ -22,6 +22,7 @@ package me.clip.placeholderapi.expansion.manager;
 
 import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Sets;
+import com.google.common.util.concurrent.ThreadFactoryBuilder;
 
 import java.io.File;
 import java.lang.reflect.Modifier;
@@ -36,6 +37,8 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.logging.Level;
 import java.util.stream.Collectors;
@@ -87,6 +90,9 @@ public final class LocalExpansionManager implements Listener {
     @NotNull
     private final Map<String, PlaceholderExpansion> expansions = new ConcurrentHashMap<>();
     private final ReentrantLock expansionsLock = new ReentrantLock();
+    @NotNull
+    private final ExecutorService loader = Executors.newCachedThreadPool(
+            new ThreadFactoryBuilder().setNameFormat("placeholderapi-loader-#%1$d").setDaemon(true).build());
 
 
     public LocalExpansionManager(@NotNull final PlaceholderAPIPlugin plugin) {
@@ -441,7 +447,7 @@ public final class LocalExpansionManager implements Listener {
                 plugin.getLogger().log(Level.SEVERE, "Failed to load expansion file: " + file.getAbsolutePath(), e);
                 return null;
             }
-        });
+        }, loader);
     }
 
 
