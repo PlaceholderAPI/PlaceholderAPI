@@ -434,7 +434,7 @@ public final class LocalExpansionManager implements Listener {
                 }
 
                 return expansionClass;
-            } catch (VerifyError | NoClassDefFoundError e) {
+            } catch (LinkageError e) {
                 Msg.severe("Failed to load expansion %s (is a dependency missing?)", e, file.getName());
                 return null;
             } catch (Exception e) {
