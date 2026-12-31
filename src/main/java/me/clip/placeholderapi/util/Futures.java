@@ -42,10 +42,23 @@ public final class Futures {
                                         @NotNull final CompletableFuture<T> future,
                                         @NotNull final BiConsumer<T, Throwable> consumer) {
         future.whenComplete((value, exception) -> {
+            if (!plugin.isEnabled()) {
+                return;
+            }
             if (Bukkit.isPrimaryThread()) {
                 consumer.accept(value, exception);
             } else {
-                plugin.getScheduler().runTask(() -> consumer.accept(value, exception));
+                try {
+                    plugin.getScheduler().runTask(() -> {
+                        if (plugin.isEnabled()) {
+                            consumer.accept(value, exception);
+                        }
+                    });
+                } catch (RuntimeException e) {
+                    if (plugin.isEnabled()) {
+                        throw e;
+                    }
+                }
             }
         });
     }

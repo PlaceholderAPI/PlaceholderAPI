@@ -51,6 +51,7 @@ import me.clip.placeholderapi.expansion.PlaceholderExpansion;
 import me.clip.placeholderapi.expansion.Taskable;
 import me.clip.placeholderapi.expansion.VersionSpecific;
 import me.clip.placeholderapi.expansion.cloud.CloudExpansion;
+import me.clip.placeholderapi.util.ExpansionSafetyCheck;
 import me.clip.placeholderapi.util.FileUtil;
 import me.clip.placeholderapi.util.Futures;
 import me.clip.placeholderapi.util.Msg;
@@ -99,7 +100,20 @@ public final class LocalExpansionManager implements Listener {
     }
 
     public void load(@NotNull final CommandSender sender) {
-        registerAll(sender);
+        registerAll(sender, findExpansionsOnDisk(), null);
+    }
+
+    public void load(@NotNull final CommandSender sender, @NotNull final Runnable onSafetyCheckComplete) {
+        registerAll(sender, findExpansionsOnDisk(), onSafetyCheckComplete);
+    }
+
+    public void load(@NotNull final CommandSender sender,
+                     @NotNull final ExpansionSafetyCheck.Verification verification) {
+        if (!verification.isVerified()) {
+            Msg.warn("Local expansion jars were withheld because the safety check did not complete.");
+            return;
+        }
+        registerAll(sender, loadExpansionFiles(verification), null);
     }
 
     public void kill() {
@@ -347,11 +361,24 @@ public final class LocalExpansionManager implements Listener {
         return true;
     }
 
-    private void registerAll(@NotNull final CommandSender sender) {
-        Msg.info("Placeholder expansion registration initializing...");
-
-        Futures.onMainThread(plugin, findExpansionsOnDisk(), (classes, exception) -> {
+    private void registerAll(@NotNull final CommandSender sender,
+                             @NotNull final CompletableFuture<List<Class<? extends PlaceholderExpansion>>> future,
+                             @Nullable final Runnable onSafetyCheckComplete) {
+        Futures.onMainThread(plugin, future, (classes, exception) -> {
+            if (!plugin.isEnabled()) {
+                return;
+            }
             if (exception != null) {
+                if (exception.getMessage() != null && exception.getMessage().contains("safety check")) {
+                    final boolean matched = exception.getMessage().contains("matched known malicious expansion");
+                    Msg.severe(matched
+                            ? "Local expansion jars matched a known malicious hash and were withheld."
+                            : "Local expansion jars were withheld because the safety check could not verify them.");
+                    if (onSafetyCheckComplete != null && !matched) {
+                        onSafetyCheckComplete.run();
+                    }
+                    return;
+                }
                 Msg.severe("Failed to load class files of expansion.", exception);
                 return;
             }
@@ -386,6 +413,9 @@ public final class LocalExpansionManager implements Listener {
             Msg.msg(sender, message.toString());
 
             Bukkit.getPluginManager().callEvent(new ExpansionsLoadedEvent(registered));
+            if (onSafetyCheckComplete != null) {
+                onSafetyCheckComplete.run();
+            }
         });
     }
 
@@ -401,21 +431,57 @@ public final class LocalExpansionManager implements Listener {
 
     @NotNull
     public CompletableFuture<@NotNull List<@Nullable Class<? extends PlaceholderExpansion>>> findExpansionsOnDisk() {
-        File[] files = folder.listFiles((dir, name) -> name.endsWith(".jar"));
-        if (files == null) {
-            return CompletableFuture.completedFuture(Collections.emptyList());
-        }
-
-        return Arrays.stream(files)
-                .map(this::findExpansionInFile)
-                .collect(Futures.collector());
+        return plugin.verifyExpansionDirectory().thenCompose(verification -> {
+            if (verification == null || !verification.isVerified()) {
+                final CompletableFuture<List<Class<? extends PlaceholderExpansion>>> failed = new CompletableFuture<>();
+                final String reason = verification != null && verification.isMatched()
+                        ? "Expansion safety check matched known malicious expansion hash"
+                        : "Expansion safety check could not verify local expansion jars";
+                failed.completeExceptionally(new IllegalStateException(reason));
+                return failed;
+            }
+            return loadExpansionFiles(verification);
+        });
     }
 
     @NotNull
     public CompletableFuture<@Nullable Class<? extends PlaceholderExpansion>> findExpansionInFile(
             @NotNull final File file) {
+        return findExpansionInFiles(Collections.singletonList(file)).thenApply(classes -> classes.isEmpty() ? null : classes.get(0));
+    }
+
+    public CompletableFuture<List<@Nullable Class<? extends PlaceholderExpansion>>> findExpansionInFiles(
+            @NotNull final Collection<File> files) {
+        return plugin.verifyExpansionFilesDetailed(files).thenCompose(verification -> {
+            // Unreadable files are skipped, so nothing was verified if none of the requested files are left.
+            if (verification == null || !verification.isVerified()
+                    || (verification.getFiles().isEmpty() && !files.isEmpty())) {
+                final CompletableFuture<List<Class<? extends PlaceholderExpansion>>> failed = new CompletableFuture<>();
+                final String reason = verification != null && verification.isMatched()
+                        ? "Expansion safety check matched known malicious expansion hash"
+                        : "Expansion safety check could not verify the requested expansion jars";
+                failed.completeExceptionally(new IllegalStateException(reason));
+                return failed;
+            }
+            return loadExpansionFiles(verification);
+        });
+    }
+
+    private CompletableFuture<List<Class<? extends PlaceholderExpansion>>> loadExpansionFiles(
+            @NotNull final ExpansionSafetyCheck.Verification verification) {
+        return verification.getFiles().stream()
+                .map(file -> loadExpansionInFile(file, verification))
+                .collect(Futures.collector());
+    }
+
+    private CompletableFuture<@Nullable Class<? extends PlaceholderExpansion>> loadExpansionInFile(
+            @NotNull final File file, @NotNull final ExpansionSafetyCheck.Verification verification) {
         return CompletableFuture.supplyAsync(() -> {
             try {
+                if (!verification.isCurrent(file)) {
+                    Msg.warn("Expansion file changed after its safety check and was withheld: %s", file.getName());
+                    return null;
+                }
                 final Class<? extends PlaceholderExpansion> expansionClass = FileUtil.findClass(file, PlaceholderExpansion.class);
 
                 if (expansionClass == null) {

@@ -42,7 +42,7 @@ public final class ServerLoadEventListener implements Listener {
     @EventHandler
     public void onServerLoad(@NotNull final ServerLoadEvent event) {
         HandlerList.unregisterAll(this);
-        plugin.getLocalExpansionManager().load(Bukkit.getConsoleSender());
+        plugin.loadExpansionsOnStartup();
     }
 
 }

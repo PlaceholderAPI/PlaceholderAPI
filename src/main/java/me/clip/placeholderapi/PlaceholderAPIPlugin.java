@@ -20,9 +20,12 @@
 
 package me.clip.placeholderapi;
 
+import java.io.File;
 import java.text.SimpleDateFormat;
+import java.util.Collection;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
 
 import me.clip.placeholderapi.commands.PlaceholderCommandRouter;
 import me.clip.placeholderapi.configuration.PlaceholderAPIConfig;
@@ -84,8 +87,9 @@ public final class PlaceholderAPIPlugin extends JavaPlugin {
     @NotNull
     private final TaskScheduler scheduler = UniversalScheduler.getScheduler(this);
 
+    private final ExpansionSafetyCheck expansionSafetyCheck = new ExpansionSafetyCheck(this);
+
     private BukkitAudiences adventure;
-    private boolean safetyCheck = false;
 
 
     /**
@@ -145,31 +149,16 @@ public final class PlaceholderAPIPlugin extends JavaPlugin {
     @Override
     public void onLoad() {
         saveDefaultConfig();
-
-        safetyCheck = new ExpansionSafetyCheck(this).runChecks();
-
-        if (safetyCheck) {
-            return;
-        }
-
         instance = this;
     }
 
     @Override
     public void onEnable() {
-        if (safetyCheck) {
-            return;
-        }
-
         setupCommand();
         setupMetrics();
         setupExpansions();
 
         adventure = BukkitAudiences.create(this);
-
-        if (config.isCloudEnabled()) {
-            getCloudExpansionManager().load();
-        }
 
         if (config.checkUpdates()) {
             new UpdateChecker(this).fetch();
@@ -178,10 +167,7 @@ public final class PlaceholderAPIPlugin extends JavaPlugin {
 
     @Override
     public void onDisable() {
-        if (safetyCheck) {
-            return;
-        }
-
+        expansionSafetyCheck.close();
         getCloudExpansionManager().kill();
         getLocalExpansionManager().kill();
 
@@ -195,18 +181,54 @@ public final class PlaceholderAPIPlugin extends JavaPlugin {
         instance = null;
     }
 
+    public void reloadWithSafetyCheck(@NotNull final CommandSender sender) {
+        expansionSafetyCheck.reload(sender);
+    }
+
+    public CompletableFuture<Boolean> verifyExpansionFiles(@NotNull final Collection<File> files) {
+        return expansionSafetyCheck.verifyFiles(files);
+    }
+
+    public CompletableFuture<ExpansionSafetyCheck.Verification> verifyExpansionFilesDetailed(
+            @NotNull final Collection<File> files) {
+        return expansionSafetyCheck.verifyFilesDetailed(files);
+    }
+
+    public CompletableFuture<ExpansionSafetyCheck.Verification> verifyExpansionDirectory() {
+        return expansionSafetyCheck.verifyDirectory();
+    }
+
     public void reloadConf(@NotNull final CommandSender sender) {
+        reloadConf(sender, true, null);
+    }
+
+    public void reloadConf(@NotNull final CommandSender sender, final boolean readConfig,
+                           final ExpansionSafetyCheck.Verification verification) {
         getLocalExpansionManager().kill();
 
-        reloadConfig();
+        if (readConfig) {
+            reloadConfig();
+        }
 
-        getLocalExpansionManager().load(sender);
+        if (verification == null) {
+            getLocalExpansionManager().load(sender);
+        } else {
+            getLocalExpansionManager().load(sender, verification);
+        }
 
         if (config.isCloudEnabled()) {
             getCloudExpansionManager().load();
         } else {
             getCloudExpansionManager().kill();
         }
+    }
+
+    public void loadExpansionsOnStartup() {
+        getLocalExpansionManager().load(Bukkit.getConsoleSender(), () -> {
+            if (isEnabled() && config.isCloudEnabled()) {
+                getCloudExpansionManager().load();
+            }
+        });
     }
 
     @NotNull
@@ -280,8 +302,7 @@ public final class PlaceholderAPIPlugin extends JavaPlugin {
             Class.forName("org.bukkit.event.server.ServerLoadEvent");
             new ServerLoadEventListener(this);
         } catch (final ClassNotFoundException ignored) {
-            scheduler
-                    .runTaskLater(() -> getLocalExpansionManager().load(Bukkit.getConsoleSender()), 1);
+            scheduler.runTaskLater(this::loadExpansionsOnStartup, 1);
         }
     }
 
