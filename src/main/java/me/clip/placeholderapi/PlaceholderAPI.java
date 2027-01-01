@@ -229,6 +229,31 @@ public final class PlaceholderAPI {
     }
 
     /**
+     * Escapes all placeholders in the provided text so that they are not parsed by
+     * {@link #setPlaceholders(OfflinePlayer, String)} or
+     * {@link #setBracketPlaceholders(OfflinePlayer, String)}.
+     * <br>Every backslash and every placeholder delimiter ({@code %}, <code>{</code> and
+     * <code>}</code>) is prefixed with a backslash. Parsing the escaped text returns the
+     * original text, so {@code setPlaceholders(player, escapePlaceholders(text))}
+     * equals {@code text}.
+     *
+     * @param text Text to escape
+     * @return The escaped text with all placeholders kept as literal text
+     */
+    @NotNull
+    public static String escapePlaceholders(@NotNull final String text) {
+        final StringBuilder builder = new StringBuilder(text.length() + (text.length() >> 3));
+        for (int i = 0; i < text.length(); i++) {
+            final char current = text.charAt(i);
+            if (current == '\\' || current == '%' || current == '{' || current == '}') {
+                builder.append('\\');
+            }
+            builder.append(current);
+        }
+        return builder.toString();
+    }
+
+    /**
      * Check if a specific placeholder identifier is currently registered
      *
      * @param identifier The identifier to check
