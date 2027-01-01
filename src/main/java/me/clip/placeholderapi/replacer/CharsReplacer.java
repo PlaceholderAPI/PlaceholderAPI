@@ -39,10 +39,16 @@ public final class CharsReplacer implements Replacer {
     /**
      * Translates placeholders within the provided text using a high-performance
      * character-scanning approach.
-     * * <p>The method identifies placeholders delimited by the defined {@link Closure}
+     * <p>The method identifies placeholders delimited by the defined {@link Closure}
      * (e.g., %identifier_params% or {identifier_params}). If a placeholder is
      * successfully identified, the provided lookup function is used to fetch the
      * corresponding {@link PlaceholderExpansion}.</p>
+     * <p>A backslash escapes the next character when it is a backslash or one of the
+     * placeholder delimiters {@code %}, <code>{</code> and <code>}</code>. The backslash is
+     * removed and the escaped character is kept as literal text. For example,
+     * {@code \%player_name%} results in {@code %player_name%} without parsing the
+     * placeholder. Use {@link me.clip.placeholderapi.PlaceholderAPI#escapePlaceholders(String)}
+     * to escape a string.</p>
      *
      * @param text   The raw text containing potential placeholders to be replaced.
      * @param player The {@link OfflinePlayer} to contextually parse the placeholders against.
@@ -57,63 +63,72 @@ public final class CharsReplacer implements Replacer {
     public String apply(@NotNull final String text, @Nullable final OfflinePlayer player,
                         @NotNull final Function<String, @Nullable PlaceholderExpansion> lookup) {
         final char head = closure.head;
-        int startPlaceholder = text.indexOf(head);
-
-        if (startPlaceholder == -1) {
-            return text;
-        }
-
+        final char tail = closure.tail;
         final int length = text.length();
         final StringBuilder builder = new StringBuilder(length + (length >> 3));
         int cursor = 0;
 
-        final char tail = closure.tail;
+        while (cursor < length) {
+            final char current = text.charAt(cursor);
 
-        loop: do {
-            // Append plain text preceding the placeholder
-            if (startPlaceholder > cursor) {
-                builder.append(text, cursor, startPlaceholder);
+            if (current == '\\') {
+                if (cursor + 1 < length) {
+                    final char escaped = text.charAt(cursor + 1);
+                    if (escaped == '\\' || escaped == '%' || escaped == '{' || escaped == '}') {
+                        builder.append(escaped);
+                        cursor += 2;
+                        continue;
+                    }
+                }
+                builder.append(current);
+                cursor++;
+                continue;
             }
 
-            final int endPlaceholder = text.indexOf(tail, startPlaceholder + 1);
+            if (current != head) {
+                builder.append(current);
+                cursor++;
+                continue;
+            }
+
+            final int endPlaceholder = text.indexOf(tail, cursor + 1);
 
             if (endPlaceholder == -1) {
-                builder.append(text, startPlaceholder, length);
+                builder.append(text, cursor, length);
                 return builder.toString();
             }
 
             int underscoreIndex = -1;
+            boolean invalid = false;
 
-            for (int i = startPlaceholder + 1; i < endPlaceholder; i++) {
-                final char current = text.charAt(i);
+            for (int i = cursor + 1; i < endPlaceholder; i++) {
+                final char currentChar = text.charAt(i);
 
-                if (current == ' ' && underscoreIndex == -1) {
+                if (currentChar == ' ' && underscoreIndex == -1) {
                     // Invalid placeholder (contains space before _).
                     // Treat the opening symbol as literal text and search for the next one.
-                    builder.append(head);
-                    cursor = startPlaceholder + 1;
-                    startPlaceholder = text.indexOf(head, cursor);
-
-                    // Safety check: If no more placeholders exist, break to finalize
-                    if (startPlaceholder == -1) {
-                        break loop;
-                    }
-                    continue loop;
+                    invalid = true;
+                    break;
                 }
 
-                if (current == '_' && underscoreIndex == -1) {
+                if (currentChar == '_' && underscoreIndex == -1) {
                     underscoreIndex = i;
                 }
             }
 
-            if (underscoreIndex == -1) {
-                builder.append(text, startPlaceholder, endPlaceholder + 1);
-                cursor = endPlaceholder + 1;
-                startPlaceholder = text.indexOf(head, cursor);
+            if (invalid) {
+                builder.append(head);
+                cursor++;
                 continue;
             }
 
-            String identifier = text.substring(startPlaceholder + 1, underscoreIndex);
+            if (underscoreIndex == -1) {
+                builder.append(text, cursor, endPlaceholder + 1);
+                cursor = endPlaceholder + 1;
+                continue;
+            }
+
+            final String identifier = text.substring(cursor + 1, underscoreIndex);
             String parameters = "";
 
             if (underscoreIndex + 1 < endPlaceholder) {
@@ -137,12 +152,6 @@ public final class CharsReplacer implements Replacer {
             }
 
             cursor = endPlaceholder + 1;
-            startPlaceholder = text.indexOf(head, cursor);
-
-        } while (startPlaceholder != -1);
-
-        if (cursor < length) {
-            builder.append(text, cursor, length);
         }
 
         return builder.toString();

@@ -27,6 +27,7 @@ import static me.clip.placeholderapi.Values.MockPlayerPlaceholderExpansion.PLAYE
 import static me.clip.placeholderapi.Values.MockPlayerPlaceholderExpansion.EMPTY_ARGUMENT;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 
+import me.clip.placeholderapi.PlaceholderAPI;
 import me.clip.placeholderapi.Values;
 import org.junit.jupiter.api.Test;
 
@@ -71,6 +72,59 @@ public final class ReplacerUnitTester {
         final String text = "10% and %hello world 15%";
 
         assertEquals(text, Values.CHARS_REPLACER.apply(text, null, Values.PLACEHOLDERS::get));
+    }
+
+    @Test
+    void escapedPlaceholderIsNotParsed() {
+        assertEquals("%player_name%",
+                Values.CHARS_REPLACER.apply("\\%player_name%", null, Values.PLACEHOLDERS::get));
+    }
+
+    @Test
+    void escapedBackslashKeepsFollowingPlaceholderParsed() {
+        assertEquals("\\" + PLAYER_NAME,
+                Values.CHARS_REPLACER.apply("\\\\%player_name%", null, Values.PLACEHOLDERS::get));
+    }
+
+    @Test
+    void escapedBracketPlaceholderIsNotParsed() {
+        final Replacer bracketReplacer = new CharsReplacer(Replacer.Closure.BRACKET);
+
+        assertEquals("{player_name}",
+                bracketReplacer.apply("\\{player_name}", null, Values.PLACEHOLDERS::get));
+    }
+
+    @Test
+    void escapedTextRoundTripsThroughPercentReplacer() {
+        final String[] inputs = {
+                "%player_name%",
+                "My name is %player_name% and 100% sure",
+                "{player_name}",
+                "\\%player_name%",
+                "back\\slash",
+                "no placeholders"
+        };
+
+        for (final String input : inputs) {
+            assertEquals(input, Values.CHARS_REPLACER.apply(
+                    PlaceholderAPI.escapePlaceholders(input), null, Values.PLACEHOLDERS::get));
+        }
+    }
+
+    @Test
+    void escapedTextRoundTripsThroughBracketReplacer() {
+        final Replacer bracketReplacer = new CharsReplacer(Replacer.Closure.BRACKET);
+        final String[] inputs = {
+                "{player_name}",
+                "My name is {player_name} and %player_name%",
+                "\\{player_name}",
+                "back\\slash"
+        };
+
+        for (final String input : inputs) {
+            assertEquals(input, bracketReplacer.apply(
+                    PlaceholderAPI.escapePlaceholders(input), null, Values.PLACEHOLDERS::get));
+        }
     }
 
 }
